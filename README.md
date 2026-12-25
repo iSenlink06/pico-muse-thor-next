@@ -1,5 +1,17 @@
 # pico-muse-thor-next (`sm_110a` / DRIVE Thor 64GB)
 
+> ⚠️ **64 GB Thor 主机内存 / Swap / 防死机硬性护栏（任何手动或 AI 部署前必读）**
+> 1. **64 GB DRIVE/Jetson Thor 上 Linux 实际可见内存仅 `~58.67 GiB`（`MemTotal`）**，且常运行 `PREEMPT_RT`（`linux-rt`）实时内核，默认 `Swap: 0B`。`pico-muse`（`8×1M Q8_0`）GPU 大页实占 `~46.03 GiB`，另需 **`~6.1–6.3 GiB`** 普通 4KB 主机内存（RSS：202K 词表 + safetensors 暂存 + 线程）。无 Swap 时锁 `>= 46 GiB` 大页，权重页缓存与运行时压力会饿死 `PREEMPT_RT` 内核，跑一阵就硬死机。
+> 2. **先配 `12–16 GiB` Swap**：`free -h` 显示 `Swap: 0B` 或 `< 8 GiB` 时，先创建 16 GiB swapfile 并持久化（`vm.swappiness=10`），再动大页。
+> 3. **大页安全上限 `23552`（`46.00 GiB`）**：`PICO_HUGEPAGES` 禁止超过此值（除非已确认 Swap `>= 12 GiB`）。`23552` 装得下本引擎 `8×1M Q8_0`（实占 `46.027 GiB`，余 `~2.33 GiB` 4KB 主机内存）。若板上跑桌面 GUI / Docker，请降 `PICO_MAX_SLOTS` 或改用低档大页。
+> 4. **散热与稳定性排查**：持续 8 路并发解码 GPU 计算/功耗很高，确认风扇与 `nvpmodel` 散热档充足（`/sys/devices/virtual/thermal/thermal_zone*/temp`）；若遇 CUDA Graph 卡死，设 `MUSE_CUDA_GRAPH=0` 并检查 `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`。
+
+> ⚠️ **64 GB Thor Host Memory / Swap / Anti-Freeze Hard Guardrails (MUST READ before any manual or AI deployment)**
+> 1. **A 64 GB DRIVE/Jetson Thor only exposes `~58.67 GiB` (`MemTotal`) to Linux**, and often runs the `PREEMPT_RT` (`linux-rt`) kernel with `0 B` Swap by default. `pico-muse` (`8×1M Q8_0`) uses `~46.03 GiB` GPU HugePages **plus `~6.1–6.3 GiB`** normal 4KB host RSS (202K vocab + safetensors staging + threads). Locking `>= 46 GiB` HugePages without Swap starves the `PREEMPT_RT` kernel — "runs for a while then freezes".
+> 2. **Configure `12–16 GiB` Swap first**: if `free -h` shows `Swap: 0B` or `< 8 GiB`, create a 16 GiB swapfile and persist it (`vm.swappiness=10`) before touching HugePages.
+> 3. **HugePages safe cap `23552` (`46.00 GiB`)**: never exceed `PICO_HUGEPAGES=23552` unless Swap `>= 12 GiB` is verified. `23552` fits this engine's `8×1M Q8_0` (`46.027 GiB` used, `~2.33 GiB` 4KB host RAM reserved). If running desktop GUI / Docker on Thor, lower `PICO_MAX_SLOTS` or use a lower HugePages tier.
+> 4. **Cooling & stability diagnostics**: sustained 8-slot concurrent decoding runs high GPU compute/power; ensure chassis fans / `nvpmodel` cooling profile are adequate (`/sys/devices/virtual/thermal/thermal_zone*/temp`). If CUDA Graph hangs occur, set `MUSE_CUDA_GRAPH=0` and inspect `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`.
+
 Blackwell (`sm_110a`, DRIVE Thor 48 GiB CUDA limit) port of `pico-muse-ampere-next`, enabling **8-slot × 1M Context (`Q8_0`) + On-Demand Vision** for **Muse-Glimmer-1.5-30B-NVFP4** on a single 64 GB Thor node.
 
 ## Architecture & Key Optimizations
