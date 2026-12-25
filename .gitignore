@@ -1,0 +1,14 @@
+# Build artifacts
+build/
+*.o
+*.so
+*.a
+
+# Runtime, logs & models
+__pycache__/
+*.py[cod]
+*.sock
+*.log
+.DS_Store
+models/
+cuda12/
