@@ -65,3 +65,25 @@ PICO_MUSE_ROOT=/path/to/muse-glimmer-1.5 \
 PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=1048576 PICO_KV_DTYPE=q8_0 \
 ./serve-muse.sh
 ```
+
+## 致谢 / Acknowledgements
+
+
+
+本项目结合了多位网友与开源项目的方案，在此致谢（排名不分先后）：
+
+
+
+- [tu95/pico-thor](https://github.com/tu95/pico-thor) — 纯 CUDA C++20/PTX 零框架推理引擎，本仓为 DRIVE Thor `sm_110a` 移植基线（MIT）。
+
+- [meta-models](https://huggingface.co/meta-models) — Muse-Glimmer-1.5-30B-NVFP4 主模型与 assistant DFlash-2 草稿模型权重。
+
+- [dari-ai](https://huggingface.co/dari-ai) / [incoai/splash](https://github.com/incoai/splash) — DFlash-2 草稿器与 suffix-automaton 查表先验（Apache-2.0）。
+
+- [jesdga95/basalt](https://github.com/jesdga95/basalt) 与 [MiaAI-Lab/sparkDash](https://github.com/MiaAI-Lab/sparkDash) — 内置 Web 控制台改造并启发（MIT）。
+
+- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib)、[nlohmann/json](https://github.com/nlohmann/json)、[nothings/stb](https://github.com/nothings/stb) — 第三方库（MIT / Public Domain）。
+
+
+
+网友免费分享，值得我们支持——如果这些方案帮到了你，欢迎给上游仓库点个 Star。
