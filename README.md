@@ -14,6 +14,28 @@
 
 Blackwell (`sm_110a`, DRIVE Thor 48 GiB CUDA limit) port of `pico-muse-ampere-next`, enabling **8-slot × 1M Context (`Q8_0`) + On-Demand Vision** for **Muse-Glimmer-1.5-30B-NVFP4** on a single 64 GB Thor node.
 
+## v0.14.1-thor-next-fix1 (2026-12-29) — Disconnect Deadlock & 99% CPU Spin Hotfix
+
+Fixes a severe scheduling defect on long-context deployments: after a client/gateway read-timeout disconnect (~300s), the engine kept running the cancelled prefill to completion, exhausting `active_slots=2/2`, spinning at `99.9%` CPU on zero-progress slots, and stalling `SIGTERM` shutdown for 20s until `SIGKILL`.
+
+| Area | Fix |
+| :--- | :--- |
+| **Prefill Disconnect Cancellation** | Lock-free `SchedReq::cancel_flag` + `admit_request(..., is_cancelled)`; `step_scheduler()` checks `cancel_flag` before every prefill chunk; `PICO_SLOT_IDLE_TIMEOUT_S` (default `120`s) + `PICO_SLOT_MAX_SECONDS` (default `900`s) watchdogs |
+| **Piggyback Failure & Zero-Progress Spin Guard** | `finish_slot(s, "error", false)` on piggyback `ensure_writable` failure; `tok_ids.empty()` exit guard; `forward_target(..., slot_idx)` parameterized (CUDA graphs scoped to `slot_idx == 0`), restoring full `prefill_chunk_=4096` for single active `slot != 0` requests |
+| **Graceful Shutdown Drain** | `MuseEngine::abort_all_slots` + `MuseHttpScheduler::shutdown()` / `run_loop()` queue drain (`pending_` / `nll_q_`) + `!g_stop` check in `drain_sched_req` — `systemctl stop` now `0.835s`, no `SIGKILL` |
+| **WebUI Chat Tab Default Limit** | Default `maxTokens` in `web/chat.js` raised `4096` → `8192` |
+
+Verification: `[0-spill] PASS (0 local spills across 170 kernels)` · `make test-muse` `22,793,613` assertions PASS (ASan+UBSan clean) · 120K/30K concurrent disconnect stress `DISCONNECT_STRESS_PASS` · `systemctl stop` `0.835s`.
+
+Pre-Flight Checklist (`DRIVE Thor 64GB`):
+
+| Pre-Flight Item | Required Setting | Verified Value |
+| :--- | :---: | :--- |
+| **System Swap** | **`>= 12–16 GiB`** | Mandatory before serving |
+| **`PICO_HUGEPAGES`** | **`<= 23552` (`46.00 GiB`)** | Leaves headroom for 4KB host pages |
+| **`PICO_MAX_SLOTS`** | **`2` ~ `4`** (engine max `8`) | `PICO_MAX_SLOTS=2`: `35,310` pages (`2.26M` tok), `C=2` `87.01 tok/s` |
+| **`PICO_KV_DTYPE` & Vision** | `q8_0` + `--vision-on-demand` | `46.027 / 48.00 GiB`, `0 MiB` vision idle overhead |
+
 ## Architecture & Key Optimizations
 
 | Module / Feature | Implementation | Benefit |
@@ -25,6 +47,7 @@ Blackwell (`sm_110a`, DRIVE Thor 48 GiB CUDA limit) port of `pico-muse-ampere-ne
 | **Per-Slot `DFlash-2` Graph** | `slots_[s].graph_df` for `s = 0..7` | Low-overhead CUDA Graph fallback for `B=1` |
 | **Blackwell Budget & LM Head** | `MUSE_BATCH_TOK_BUDGET=64` + `nvfp4_lm_head_greedy_argmax` up to `M_out <= 64` | Eliminates `51.7 MB` FP32 logit writeback up to `M=64` |
 | **Piggyback Prefill Fix** | `step_scheduler()` threshold raised to `tok_ids.size() < 128` (`M_pad=128`) | Eliminates `slots 4..7` prefill starvation (`8.5–9.9s` wait removed) |
+| **Built-in Web Console** | `web/` (chat / bench / monitor / logs / api-hub, i18n zh/en/es/ru) served via `--web-dir` | Zero-dependency browser UI for chat, benchmark, VRAM/KV monitoring |
 
 ## Verified DRIVE Thor 64GB Benchmarks (`8 × 1M ctx Q8_0 + --vision-on-demand`)
 
@@ -65,6 +88,15 @@ PICO_MUSE_ROOT=/path/to/muse-glimmer-1.5 \
 PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=1048576 PICO_KV_DTYPE=q8_0 \
 ./serve-muse.sh
 ```
+
+## Release Assets
+
+Prebuilt binaries for this tag are attached to the [v0.14.1-thor-next-fix1 Release](https://github.com/iSenlink06/pico-muse-thor-next/releases/tag/v0.14.1-thor-next-fix1):
+
+| File | SHA-256 |
+| :--- | :--- |
+| `pico-muse` (`sm_110a`, `aarch64`) | `2d21ce3847880250299774b7e7561bdee51296bbc4935a9457116beac41565f4` |
+| `pico-muse-thor-next-v0.14.1-fix1-linux-aarch64-thor.tar.gz` | `a0571bae812c1e15ed73ea487a8be312596ae288702d354b212fc520af7c0ea0` |
 
 ## 致谢 / Acknowledgements
 

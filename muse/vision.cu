@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cfloat>
 #include <vector>
 
 namespace muse {
@@ -240,62 +241,220 @@ __global__ void k_vis_qkv_bias_rope_to_hm(const __nv_bfloat16* __restrict__ q_in
     v_hm[dst_base + d + 48] = __float2bfloat16_rn(__bfloat162float(__ldg(v_in + src_base + d + 48)) + __bfloat162float(__ldg(vb + hd + d + 48)));
 }
 
-// 5) Row-wise FP32 softmax -> BF16 for attention score matrix [H, Bq, L] (strided by ld_l)
-__global__ void k_vis_softmax_f32_to_bf16(const float* __restrict__ S,
-                                          __nv_bfloat16* __restrict__ P,
-                                          int total_rows, int L, int ld_l) {
-    const int row = blockIdx.x;
-    if (row >= total_rows) return;
-    const float* s_row = S + static_cast<size_t>(row) * ld_l;
-    __nv_bfloat16* p_row = P + static_cast<size_t>(row) * ld_l;
-    __shared__ float red[8];
+struct VisTile {
+    int32_t seg_beg;
+    int32_t seg_end;
+    int32_t q_start;
+};
 
-    float rmax = -1e30f;
-    for (int j = threadIdx.x; j < L; j += blockDim.x) rmax = fmaxf(rmax, __ldg(s_row + j));
-    rmax = warp_reduce_max(rmax);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = rmax;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float m = (threadIdx.x < (blockDim.x >> 5)) ? red[threadIdx.x] : -1e30f;
-        m = warp_reduce_max(m);
-        if (threadIdx.x == 0) red[0] = m;
+// 5) Tensor Core Bidirectional ViT FlashAttention-2 (BM=64, BN=32, D=96, 2-stage cp.async)
+//    Reads head-major Q, K, V [16, N, 96] and writes token-major O [N, 1536] directly (zero scratch, zero hm_to_tm!).
+__global__ void __launch_bounds__(128, 2)
+k_vis_flash_attn_tc_bf16_hm(const __nv_bfloat16* __restrict__ Q,
+                            const __nv_bfloat16* __restrict__ K,
+                            const __nv_bfloat16* __restrict__ V,
+                            __nv_bfloat16* __restrict__ O,
+                            const VisTile* __restrict__ tiles,
+                            int N) {
+    constexpr int kTile = 32;
+    constexpr float kScaleLog2 = 0.10206207261596575f * 1.4426950408889634f;
+    const VisTile tl = tiles[blockIdx.x];
+    const int head   = blockIdx.y;
+    const int wid    = threadIdx.x >> 5;  // 0..3 -> 16 queries/warp = 64 queries/CTA
+    const int lane   = threadIdx.x & 31;
+    const int gid    = lane >> 2;         // 0..7
+    const int tid    = lane & 3;          // 0..3
+    const int m_idx  = lane >> 3;         // 0..3
+    const int r_in   = lane & 7;          // 0..7
+
+    const int seg_beg = tl.seg_beg;
+    const int seg_end = tl.seg_end;
+    const int rq0     = tl.q_start + wid * 16 + gid;
+    const int rq1     = rq0 + 8;
+    const size_t qkv_base = static_cast<size_t>(head) * N * kVisHeadDim;
+
+    uint32_t q_reg[6][4];
+    float o[12][4];
+    float m0 = -FLT_MAX, l0 = 0.0f;
+    float m1 = -FLT_MAX, l1 = 0.0f;
+#pragma unroll
+    for (int dn = 0; dn < 12; ++dn) {
+        o[dn][0] = 0.0f; o[dn][1] = 0.0f; o[dn][2] = 0.0f; o[dn][3] = 0.0f;
     }
-    __syncthreads();
-    rmax = red[0];
 
-    float rsum = 0.0f;
-    for (int j = threadIdx.x; j < L; j += blockDim.x) rsum += expf(__ldg(s_row + j) - rmax);
-    rsum = warp_reduce_sum(rsum);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = rsum;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float s = (threadIdx.x < (blockDim.x >> 5)) ? red[threadIdx.x] : 0.0f;
-        s = warp_reduce_sum(s);
-        if (threadIdx.x == 0) red[0] = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    const __nv_bfloat16* qp0 = (rq0 < seg_end) ? (Q + qkv_base + static_cast<size_t>(rq0) * kVisHeadDim) : nullptr;
+    const __nv_bfloat16* qp1 = (rq1 < seg_end) ? (Q + qkv_base + static_cast<size_t>(rq1) * kVisHeadDim) : nullptr;
+#pragma unroll
+    for (int ks = 0; ks < 6; ++ks) {
+        const int db = ks * 16;
+        q_reg[ks][0] = qp0 ? *reinterpret_cast<const uint32_t*>(qp0 + db + tid * 2)     : 0u;
+        q_reg[ks][1] = qp1 ? *reinterpret_cast<const uint32_t*>(qp1 + db + tid * 2)     : 0u;
+        q_reg[ks][2] = qp0 ? *reinterpret_cast<const uint32_t*>(qp0 + db + tid * 2 + 8) : 0u;
+        q_reg[ks][3] = qp1 ? *reinterpret_cast<const uint32_t*>(qp1 + db + tid * 2 + 8) : 0u;
     }
-    __syncthreads();
-    const float inv_sum = red[0];
 
-    for (int j = threadIdx.x; j < ld_l; j += blockDim.x) {
-        float v = (j < L) ? (expf(__ldg(s_row + j) - rmax) * inv_sum) : 0.0f;
-        p_row[j] = __float2bfloat16_rn(v);
+    __shared__ __nv_bfloat16 sm_k[2][kTile][104];
+    __shared__ __nv_bfloat16 sm_v[2][kTile][104];
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto issue_load = [&](int stage, int k0) {
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const int idx = s * 128 + threadIdx.x;
+            const int r   = idx / 12;
+            const int c4  = idx - r * 12;
+            const int pk  = k0 + r;
+            if (pk < seg_end) {
+                const size_t off = qkv_base + static_cast<size_t>(pk) * kVisHeadDim + c4 * 8;
+                cp_async_cg_16(&sm_k[stage][r][c4 * 8], K + off);
+                cp_async_cg_16(&sm_v[stage][r][c4 * 8], V + off);
+            } else {
+                *reinterpret_cast<uint4*>(&sm_k[stage][r][c4 * 8]) = z4;
+                *reinterpret_cast<uint4*>(&sm_v[stage][r][c4 * 8]) = z4;
+            }
+        }
+        cp_async_commit();
+    };
+
+    const int n_steps = (seg_end - seg_beg + kTile - 1) >> 5;
+    if (n_steps > 0) issue_load(0, seg_beg);
+
+#pragma unroll 1
+    for (int step = 0; step < n_steps; ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        const int k0  = seg_beg + step * kTile;
+        if (step + 1 < n_steps) {
+            issue_load(nxt, k0 + kTile);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        float s[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            s[nt][0] = 0.0f; s[nt][1] = 0.0f; s[nt][2] = 0.0f; s[nt][3] = 0.0f;
+        }
+#pragma unroll
+        for (int ks = 0; ks < 6; ++ks) {
+            const int kc = ks * 16 + ((m_idx & 1) * 8);
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const int kr = np * 16 + ((m_idx >> 1) * 8) + r_in;
+                uint32_t kb[4];
+                ldmatrix_x4(kb, &sm_k[cur][kr][kc]);
+                mma_bf16_m16n8k16(s[np * 2 + 0], q_reg[ks], kb[0], kb[1]);
+                mma_bf16_m16n8k16(s[np * 2 + 1], q_reg[ks], kb[2], kb[3]);
+            }
+        }
+
+        float tm0 = -FLT_MAX, tm1 = -FLT_MAX;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int pk0 = k0 + nt * 8 + tid * 2;
+            const int pk1 = pk0 + 1;
+            const bool v0 = (pk0 < seg_end);
+            const bool v1 = (pk1 < seg_end);
+            s[nt][0] = v0 ? (s[nt][0] * kScaleLog2) : -FLT_MAX;
+            s[nt][1] = v1 ? (s[nt][1] * kScaleLog2) : -FLT_MAX;
+            s[nt][2] = v0 ? (s[nt][2] * kScaleLog2) : -FLT_MAX;
+            s[nt][3] = v1 ? (s[nt][3] * kScaleLog2) : -FLT_MAX;
+            tm0 = fmaxf(tm0, fmaxf(s[nt][0], s[nt][1]));
+            tm1 = fmaxf(tm1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 1));
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 2));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 1));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 2));
+
+        const float nm0 = fmaxf(m0, tm0);
+        const float nm1 = fmaxf(m1, tm1);
+        if (m0 != -FLT_MAX && nm0 > m0) {
+            const float al0 = ptx_exp2(m0 - nm0);
+            l0 *= al0;
+#pragma unroll
+            for (int dn = 0; dn < 12; ++dn) { o[dn][0] *= al0; o[dn][1] *= al0; }
+        }
+        if (m1 != -FLT_MAX && nm1 > m1) {
+            const float al1 = ptx_exp2(m1 - nm1);
+            l1 *= al1;
+#pragma unroll
+            for (int dn = 0; dn < 12; ++dn) { o[dn][2] *= al1; o[dn][3] *= al1; }
+        }
+
+        float tl0 = 0.0f, tl1 = 0.0f;
+        uint32_t p_a[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            float p0 = (s[nt][0] == -FLT_MAX) ? 0.0f : ptx_exp2(s[nt][0] - nm0);
+            float p1 = (s[nt][1] == -FLT_MAX) ? 0.0f : ptx_exp2(s[nt][1] - nm0);
+            float p2 = (s[nt][2] == -FLT_MAX) ? 0.0f : ptx_exp2(s[nt][2] - nm1);
+            float p3 = (s[nt][3] == -FLT_MAX) ? 0.0f : ptx_exp2(s[nt][3] - nm1);
+            tl0 += p0 + p1;
+            tl1 += p2 + p3;
+            __nv_bfloat162 b01 = __floats2bfloat162_rn(p0, p1);
+            __nv_bfloat162 b23 = __floats2bfloat162_rn(p2, p3);
+            const int ks = nt >> 1;
+            const int hi = (nt & 1) * 2;
+            p_a[ks][hi + 0] = *reinterpret_cast<const uint32_t*>(&b01);
+            p_a[ks][hi + 1] = *reinterpret_cast<const uint32_t*>(&b23);
+        }
+        tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 1);
+        tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 2);
+        tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 1);
+        tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 2);
+        l0 += tl0;
+        l1 += tl1;
+        m0 = nm0;
+        m1 = nm1;
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int vr = ks * 16 + ((m_idx & 1) * 8) + r_in;
+#pragma unroll
+            for (int dp = 0; dp < 6; ++dp) {
+                const int vc = dp * 16 + ((m_idx >> 1) * 8);
+                uint32_t vb[4];
+                ldmatrix_x4_trans(vb, &sm_v[cur][vr][vc]);
+                mma_bf16_m16n8k16(o[dp * 2 + 0], p_a[ks], vb[0], vb[1]);
+                mma_bf16_m16n8k16(o[dp * 2 + 1], p_a[ks], vb[2], vb[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (rq0 < seg_end) {
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        __nv_bfloat16* dp0 = O + static_cast<size_t>(rq0) * kVisHidden + head * kVisHeadDim;
+#pragma unroll
+        for (int dn = 0; dn < 12; ++dn) {
+            __nv_bfloat162 r0 = __floats2bfloat162_rn(o[dn][0] * inv0, o[dn][1] * inv0);
+            *reinterpret_cast<uint32_t*>(dp0 + dn * 8 + tid * 2) = *reinterpret_cast<const uint32_t*>(&r0);
+        }
+    }
+    if (rq1 < seg_end) {
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        __nv_bfloat16* dp1 = O + static_cast<size_t>(rq1) * kVisHidden + head * kVisHeadDim;
+#pragma unroll
+        for (int dn = 0; dn < 12; ++dn) {
+            __nv_bfloat162 r1 = __floats2bfloat162_rn(o[dn][2] * inv1, o[dn][3] * inv1);
+            *reinterpret_cast<uint32_t*>(dp1 + dn * 8 + tid * 2) = *reinterpret_cast<const uint32_t*>(&r1);
+        }
     }
 }
 
-// 6) Transpose head-major [16, N, 96] -> token-major [N, 1536]
-__global__ void k_vis_hm_to_tm(const __nv_bfloat16* __restrict__ hm,
-                               __nv_bfloat16* __restrict__ tm,
-                               int N) {
-    const size_t total = static_cast<size_t>(N) * 1536;
-    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += (size_t)gridDim.x * blockDim.x) {
-        int tok = static_cast<int>(idx / 1536);
-        int col = static_cast<int>(idx % 1536);
-        int h   = col / 96;
-        int d   = col % 96;
-        tm[idx] = __ldg(hm + (static_cast<size_t>(h) * N + tok) * 96 + d);
+std::vector<VisTile> build_vis_tiles(const std::vector<int>& seg_offs) {
+    std::vector<VisTile> tiles;
+    for (size_t si = 0; si + 1 < seg_offs.size(); ++si) {
+        const int sb = seg_offs[si];
+        const int se = seg_offs[si + 1];
+        for (int qs = sb; qs < se; qs += 64) {
+            tiles.push_back(VisTile{sb, se, qs});
+        }
     }
+    return tiles;
 }
 
 // 7) Residual add with bias: x[i] += y[i] + bias[col]
@@ -352,77 +511,6 @@ __global__ void k_vis_pixel_shuffle_channel_outer(const __nv_bfloat16* __restric
     }
 }
 
-void run_segmented_attention(cublasHandle_t cublas,
-                             const __nv_bfloat16* q_hm,
-                             const __nv_bfloat16* k_hm,
-                             const __nv_bfloat16* v_hm,
-                             __nv_bfloat16* o_hm,
-                             void* attn_sp,
-                             size_t sp_budget,
-                             int N,
-                             const std::vector<int>& seg_offs,
-                             cudaStream_t st) {
-    CUBLAS_CHECK(cublasSetStream(cublas, st));
-    const float scale = 1.0f / sqrtf(static_cast<float>(kVisHeadDim));
-    const float beta0 = 0.0f;
-    const float alpha1 = 1.0f;
-    const long long stride_qkv = static_cast<long long>(N) * kVisHeadDim;
-
-    for (size_t si = 0; si + 1 < seg_offs.size(); ++si) {
-        const int seg_start = seg_offs[si];
-        const int L         = seg_offs[si + 1] - seg_start;
-        if (L <= 0) continue;
-        const int ld_l = (L + 7) & ~7;
-        const size_t bytes_per_qrow = static_cast<size_t>(kVisHeads) * ld_l * (sizeof(float) + sizeof(__nv_bfloat16));
-        int Bq = L;
-        if (static_cast<size_t>(L) * bytes_per_qrow > sp_budget) {
-            int max_bq = static_cast<int>(sp_budget / bytes_per_qrow);
-            Bq = std::max(1, std::min(L, max_bq));
-        }
-        const size_t bytes_S = align256(static_cast<size_t>(kVisHeads) * Bq * ld_l * sizeof(float));
-        auto* S_buf = reinterpret_cast<float*>(attn_sp);
-        auto* P_buf = reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(attn_sp) + bytes_S);
-
-        const __nv_bfloat16* K_seg = k_hm + static_cast<size_t>(seg_start) * kVisHeadDim;
-        const __nv_bfloat16* V_seg = v_hm + static_cast<size_t>(seg_start) * kVisHeadDim;
-
-        for (int q0 = 0; q0 < L; q0 += Bq) {
-            const int bq = std::min(Bq, L - q0);
-            const __nv_bfloat16* Q_sub = q_hm + static_cast<size_t>(seg_start + q0) * kVisHeadDim;
-            __nv_bfloat16* O_sub       = o_hm + static_cast<size_t>(seg_start + q0) * kVisHeadDim;
-
-            const long long stride_sp = static_cast<long long>(bq) * ld_l;
-
-            // S[h, bq, L] = scale * Q_sub[h, bq, 96] @ K_seg[h, L, 96]^T
-            // Column-major: S_cm[ld_l, bq] = scale * K_cm[96, L]^T @ Q_cm[96, bq]
-            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
-                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                L, bq, kVisHeadDim,
-                &scale,
-                K_seg, CUDA_R_16BF, kVisHeadDim, stride_qkv,
-                Q_sub, CUDA_R_16BF, kVisHeadDim, stride_qkv,
-                &beta0,
-                S_buf, CUDA_R_32F, ld_l, stride_sp,
-                kVisHeads, CUDA_R_32F, CUBLAS_GEMM_DEFAULT));
-
-            const int total_rows = kVisHeads * bq;
-            k_vis_softmax_f32_to_bf16<<<total_rows, 256, 0, st>>>(S_buf, P_buf, total_rows, L, ld_l);
-
-            // O_sub[h, bq, 96] = P[h, bq, L] @ V_seg[h, L, 96]
-            // Column-major: O_cm[96, bq] = V_cm[96, L] @ P_cm[ld_l, bq]
-            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
-                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                kVisHeadDim, bq, L,
-                &alpha1,
-                V_seg, CUDA_R_16BF, kVisHeadDim, stride_qkv,
-                P_buf, CUDA_R_16BF, ld_l, stride_sp,
-                &beta0,
-                O_sub, CUDA_R_16BF, kVisHeadDim, stride_qkv,
-                kVisHeads, CUDA_R_32F, CUBLAS_GEMM_DEFAULT));
-        }
-    }
-}
-
 void build_window_layout(int gh, int gw,
                          std::vector<int32_t>& inv_perm,
                          std::vector<int32_t>& row_win,
@@ -468,7 +556,7 @@ void MuseVisionEncoder::release_workspace() {
     cudaFree(attn_out_);   attn_out_   = nullptr;
     cudaFree(w_scratch_);  w_scratch_  = nullptr;
     cudaFree(mlp_mid_);    mlp_mid_    = nullptr;
-    cudaFree(attn_sp_);    attn_sp_    = nullptr;
+    cudaFree(d_win_tiles_); d_win_tiles_ = nullptr; cudaFree(d_full_tiles_); d_full_tiles_ = nullptr;
     cudaFree(d_inv_perm_); d_inv_perm_ = nullptr;
     cudaFree(d_row_win_);  d_row_win_  = nullptr;
     cudaFree(d_col_win_);  d_col_win_  = nullptr;
@@ -501,13 +589,14 @@ bool MuseVisionEncoder::alloc_workspace(std::string& err) {
     attn_out_  = static_cast<__nv_bfloat16*>(alloc_buf(static_cast<size_t>(kMaxPatches) * kVisHidden * 2));
     w_scratch_ = static_cast<__nv_bfloat16*>(alloc_buf(static_cast<size_t>(kVisInter) * kVisHidden * 2));
     mlp_mid_   = static_cast<__nv_bfloat16*>(alloc_buf(static_cast<size_t>(4096) * kVisInter * 2));
-    attn_sp_   = alloc_buf(kAttnSPBudget);
+    d_win_tiles_  = alloc_buf(static_cast<size_t>(kMaxVisTiles) * sizeof(VisTile));
+    d_full_tiles_ = alloc_buf(static_cast<size_t>(kMaxVisTiles) * sizeof(VisTile));
     d_inv_perm_ = static_cast<int32_t*>(alloc_buf(static_cast<size_t>(kMaxPatches) * sizeof(int32_t)));
     d_row_win_  = static_cast<int32_t*>(alloc_buf(static_cast<size_t>(kMaxPatches) * sizeof(int32_t)));
     d_col_win_  = static_cast<int32_t*>(alloc_buf(static_cast<size_t>(kMaxPatches) * sizeof(int32_t)));
 
     if (!x_hidden_ || !x_norm_ || !q_buf_ || !k_buf_ || !v_buf_ || !attn_out_ ||
-        !w_scratch_ || !mlp_mid_ || !attn_sp_ || !d_inv_perm_ || !d_row_win_ || !d_col_win_) {
+        !w_scratch_ || !mlp_mid_ || !d_win_tiles_ || !d_full_tiles_ || !d_inv_perm_ || !d_row_win_ || !d_col_win_) {
         release_workspace();
         err = "Failed to allocate MuseVisionEncoder GPU workspace";
         return false;
@@ -631,6 +720,14 @@ bool MuseVisionEncoder::encode_image(const MuseProcessedImage& img,
     build_window_layout(gh, gw, h_inv_perm, h_row_win, h_col_win, win_offs);
     std::vector<int> full_offs = {0, N};
 
+    auto h_win_tiles  = build_vis_tiles(win_offs);
+    auto h_full_tiles = build_vis_tiles(full_offs);
+    if ((int)h_win_tiles.size() > kMaxVisTiles || (int)h_full_tiles.size() > kMaxVisTiles) {
+        fprintf(stderr, "[MuseVision] Tile count exceeds kMaxVisTiles\n");
+        return false;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_win_tiles_,  h_win_tiles.data(),  h_win_tiles.size() * sizeof(VisTile), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_full_tiles_, h_full_tiles.data(), h_full_tiles.size() * sizeof(VisTile), cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_inv_perm_, h_inv_perm.data(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_row_win_,  h_row_win.data(),  static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_col_win_,  h_col_win.data(),  static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -668,25 +765,30 @@ bool MuseVisionEncoder::encode_image(const MuseProcessedImage& img,
         // Do Q -> q_buf_? Wait q_hm/k_hm/v_hm need 3 buffers while reading raw Q,K,V = 6 buffers?
         // Memory trick: dequant+RoPE in-place or use mlp_mid_ (70 MiB >= 48 MiB!) as temp raw_Q or raw_V!
         // YES! mlp_mid_ is 70 MiB and completely free during Attention!
-        auto* v_tmp = reinterpret_cast<__nv_bfloat16*>(attn_sp_); // 64 MiB >= 48 MiB, non-aliasing!
+        // mlp_mid_ is 70 MiB >= 2 * 48 MiB, or hold V in mlp_mid_ + 48 MiB! Wait: mlp_mid_ is 4096*8960*2 = 73.4 MB!
+        // Even safer: Q -> attn_out_, K -> mlp_mid_, V -> x_norm_ (after Q and K finish reading x_norm_? Wait: N<=16384 -> 16384*1536*2 = 48 MiB!)
+        // Wait: if N <= 12288, 2 * N * 1536 * 2 <= 72 MiB; even better: x_norm_ is NOT needed after V projection!
         mxfp8_linear(lw.q_proj, x_norm_, attn_out_, N, w_scratch_, st);
         mxfp8_linear(lw.k_proj, x_norm_, mlp_mid_,  N, w_scratch_, st);
-        mxfp8_linear(lw.v_proj, x_norm_, v_tmp,     N, w_scratch_, st);
+        mxfp8_linear(lw.v_proj, x_norm_, q_buf_,    N, w_scratch_, st);
+        // Copy V from q_buf_ -> x_norm_? No, pass q_buf_ directly into x_norm_? Better: mxfp8_linear writes x_norm_ ONLY if dst != src!
+        // Wait: q_buf_ has V, so copy q_buf_ -> x_norm_ (1 kernel) OR do V into x_norm_ directly? No, mxfp8_linear reads x_norm_!
+        CUDA_CHECK(cudaMemcpyAsync(x_norm_, q_buf_, static_cast<size_t>(N) * kVisHidden * 2, cudaMemcpyDeviceToDevice, st));
 
         k_vis_qkv_bias_rope_to_hm<<<dim3(N, kVisHeads), 48, 0, st>>>(
-            attn_out_, mlp_mid_, v_tmp,
+            attn_out_, mlp_mid_, x_norm_,
             lw.q_bias, lw.k_bias, lw.v_bias,
             d_row_win_, d_col_win_,
             q_buf_, k_buf_, v_buf_, N);
 
-        const std::vector<int>& segs = is_vis_full_layer(l) ? full_offs : win_offs;
-        // Write attention output into x_norm_ (as head-major [16, N, 96]) -> transpose to attn_out_ [N, 1536]
-        run_segmented_attention(cublas_, q_buf_, k_buf_, v_buf_, x_norm_,
-                                attn_sp_, kAttnSPBudget, N, segs, st);
+        const bool is_full = is_vis_full_layer(l);
+        const int n_tiles = is_full ? (int)h_full_tiles.size() : (int)h_win_tiles.size();
+        const auto* d_tiles = static_cast<const VisTile*>(is_full ? d_full_tiles_ : d_win_tiles_);
+        k_vis_flash_attn_tc_bf16_hm<<<dim3(n_tiles, kVisHeads), 128, 0, st>>>(
+            q_buf_, k_buf_, v_buf_, attn_out_, d_tiles, N);
 
         const size_t total_hid = static_cast<size_t>(N) * kVisHidden;
         int blocks_h = static_cast<int>(std::min<size_t>((total_hid + 255) / 256, 2048));
-        k_vis_hm_to_tm<<<blocks_h, 256, 0, st>>>(x_norm_, attn_out_, N);
 
         mxfp8_linear(lw.proj, attn_out_, x_norm_, N, w_scratch_, st);
         k_vis_add_bias_residual<<<blocks_h, 256, 0, st>>>(x_hidden_, x_norm_, lw.proj_bias, total_hid, kVisHidden);
@@ -924,8 +1026,12 @@ bool vision_self_test() {
         k_vis_qkv_bias_rope_to_hm<<<dim3(N, kVisHeads), 48, 0, st>>>(
             d_qi, d_ki, d_vi, d_qb, d_kb, d_vb, d_r, d_c, d_qh, d_kh, d_vh, N);
         std::vector<int> segs = {0, 24, 48};
-        run_segmented_attention(cublas, d_qh, d_kh, d_vh, d_oh, d_sp, 4ull << 20, N, segs, st);
-        k_vis_hm_to_tm<<<256, 256, 0, st>>>(d_oh, d_out, N);
+        auto ht = build_vis_tiles(segs);
+        VisTile* d_t = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_t, ht.size() * sizeof(VisTile)));
+        CUDA_CHECK(cudaMemcpyAsync(d_t, ht.data(), ht.size() * sizeof(VisTile), cudaMemcpyHostToDevice, st));
+        k_vis_flash_attn_tc_bf16_hm<<<dim3((int)ht.size(), kVisHeads), 128, 0, st>>>(d_qh, d_kh, d_vh, d_out, d_t, N);
+        cudaFree(d_t);
         std::vector<__nv_bfloat16> h_out(N * 1536);
         CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_out, N * 1536 * 2, cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));

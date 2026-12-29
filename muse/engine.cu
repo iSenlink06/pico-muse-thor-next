@@ -570,7 +570,8 @@ void MuseEngine::forward_target_body(int T, int pos_start, const int* d_pos,
                                      float eff_abl_alpha,
                                      const float* d_abl_alpha,
                                      const VisPatchSlice* vis_slices,
-                                     int n_vis_slices) {
+                                     int n_vis_slices,
+                                     int slot_idx) {
     auto* x_res = x_res_.as<__nv_bfloat16>();
     auto* x_nrm = x_norm_.as<__nv_bfloat16>();
     auto* q_buf = q_buf_.as<__nv_bfloat16>();
@@ -595,7 +596,7 @@ void MuseEngine::forward_target_body(int T, int pos_start, const int* d_pos,
         }
     }
 
-    auto& sl0 = slots_[0];
+    auto& sl0 = slots_[slot_idx];
     __nv_bfloat16* slot_aux = sl0.aux_concat.as<__nv_bfloat16>();
     const int32_t* pt0 = use_paged_kv_ ? sl0.d_page_table.as<int32_t>() : nullptr;
     const size_t swa_layer_stride  = (size_t)kSwaRingCap * kKVHeads * kHeadDim;
@@ -709,14 +710,15 @@ void MuseEngine::forward_target(const int32_t* host_ids, int T, int pos_start,
                                 bool greedy_only, cudaEvent_t ev_after_tap,
                                 float eff_abl_alpha,
                                 const VisPatchSlice* vis_slices,
-                                int n_vis_slices) {
+                                int n_vis_slices,
+                                int slot_idx) {
     if (use_paged_kv_) {
-        paged_kv_.ensure_writable(slots_[0].pages, slots_[0].d_page_table, pos_start, pos_start + T, stream_);
+        paged_kv_.ensure_writable(slots_[slot_idx].pages, slots_[slot_idx].d_page_table, pos_start, pos_start + T, stream_);
     }
     const float abl_a = (eff_abl_alpha >= 0.0f) ? eff_abl_alpha : subspace_alpha();
     const bool is_m1  = (T == 1  && !capture_aux && logits_tail == 1 && !ev_after_tap && !vis_slices && n_vis_slices == 0);
     const bool is_m16 = (T == 16 &&  capture_aux && logits_tail == 16 && !ev_after_tap);
-    if (use_graphs_ && (is_m1 || is_m16)) {
+    if (slot_idx == 0 && use_graphs_ && (is_m1 || is_m16)) {
         cudaGraphExec_t& exec = is_m1
             ? (greedy_only ? graph_m1_greedy_  : graph_m1_)
             : (greedy_only ? graph_m16_greedy_ : graph_m16_);
@@ -748,7 +750,7 @@ void MuseEngine::forward_target(const int32_t* host_ids, int T, int pos_start,
     CUDA_CHECK(cudaMemcpyAsync(d_ids_.ptr, host_ids, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     forward_target_body(T, pos_start, nullptr, capture_aux, logits_tail,
                         /*run_argmax=*/greedy_only, nullptr, nullptr, aux_row_off, /*need_logits=*/!greedy_only,
-                        ev_after_tap, abl_a, nullptr, vis_slices, n_vis_slices);
+                        ev_after_tap, abl_a, nullptr, vis_slices, n_vis_slices, slot_idx);
 }
 
 void MuseEngine::forward_target_tree(const MuseTreePlan& plan, int active_n, int pos_start,
@@ -1940,7 +1942,8 @@ int MuseEngine::admit_request(uint64_t req_id,
                               const std::vector<int32_t>& prompt_ids,
                               const GenParams& params,
                               std::function<bool(int32_t)> on_token,
-                              std::function<void(const GenStats&, bool ok)> on_done) {
+                              std::function<void(const GenStats&, bool ok)> on_done,
+                              std::function<bool()> is_cancelled) {
     if (prompt_ids.empty() || params.max_tokens <= 0 ||
         static_cast<int>(prompt_ids.size()) + params.max_tokens + kDfBlock > max_ctx_) {
         return -1;
@@ -1964,11 +1967,16 @@ int MuseEngine::admit_request(uint64_t req_id,
 
     sl.active = true;
     sl.req_id = req_id;
+    sl.started_epoch = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    sl.t_pf0 = std::chrono::steady_clock::now();
+    sl.t_dec0 = sl.t_pf0;
+    sl.t_last_progress = sl.t_pf0;
     sl.params = params;
     sl.stats = GenStats{};
     sl.stats.prompt_tokens = static_cast<int>(prompt_ids.size());
     sl.on_token = std::move(on_token);
     sl.on_done = std::move(on_done);
+    sl.is_cancelled = std::move(is_cancelled);
     sl.prompt_ids = prompt_ids;
     sl.emitted_tokens.clear();
     sl.cur_img_spans.clear();
@@ -2037,6 +2045,7 @@ int MuseEngine::admit_request(uint64_t req_id,
     sl.cur_pos = prefix_hit;
     sl.has_cur_tok = false;
     sl.t_pf0 = std::chrono::steady_clock::now();
+    sl.t_last_progress = sl.t_pf0;
     total_prompt_tokens_ += (plen - prefix_hit);
     return chosen;
 }
@@ -2068,7 +2077,64 @@ EngineStatus MuseEngine::get_status() const {
     st.pool_vram_bytes = paged_kv_.pool_bytes();
     st.total_prompt_tokens = total_prompt_tokens_;
     st.total_completion_tokens = total_completion_tokens_;
+    st.slots.reserve(max_slots_);
+    const auto now_tp = std::chrono::steady_clock::now();
+    for (int s = 0; s < max_slots_; ++s) {
+        const auto& sl = slots_[s];
+        EngineSlotStatus es;
+        es.id = s;
+        es.active = sl.active;
+        if (sl.active) {
+            es.is_prefill = (sl.prefill_done < static_cast<int>(sl.prompt_ids.size()));
+            es.prompt_tokens = sl.stats.prompt_tokens;
+            es.cached_tokens = sl.stats.cached_tokens;
+            es.prefill_done = sl.prefill_done;
+            es.generated = sl.stats.completion_tokens;
+            es.max_tokens = sl.params.max_tokens;
+            es.ctx_used = sl.cur_pos;
+            es.started_epoch = sl.started_epoch;
+            es.prompt_ms = (sl.stats.prefill_ms > 0.0) ? sl.stats.prefill_ms : -1.0;
+            es.ttft_s = (sl.stats.prefill_ms > 0.0) ? (sl.stats.prefill_ms / 1000.0) : -1.0;
+            if (!es.is_prefill && sl.stats.completion_tokens > 1) {
+                double d_ms = std::chrono::duration<double, std::milli>(now_tp - sl.t_dec0).count();
+                if (d_ms > 1.0) es.tok_s = (sl.stats.completion_tokens - 1) * 1000.0 / d_ms;
+            }
+            es.verify_steps = sl.stats.spec_steps;
+            es.drafts_accepted = sl.stats.spec_accepted;
+            es.drafts_offered = static_cast<int64_t>(sl.stats.spec_steps) * 8;
+            es.draft_len = (sl.stats.spec_steps > 0) ? (static_cast<double>(sl.stats.spec_accepted) / sl.stats.spec_steps) : 0.0;
+            es.api = sl.params.api;
+            es.path = sl.params.path;
+        }
+        st.slots.push_back(std::move(es));
+    }
     return st;
+}
+
+int MuseEngine::abort_all_slots(const std::string& reason) {
+    int n = 0;
+    for (int s = 0; s < max_slots_; ++s) {
+        auto& sl = slots_[s];
+        if (!sl.active) continue;
+        sl.stats.finish_reason = reason;
+        if (sl.has_cur_tok && sl.stats.completion_tokens > 0) {
+            auto t_dec1 = std::chrono::steady_clock::now();
+            sl.stats.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - sl.t_dec0).count();
+        }
+        total_completion_tokens_ += sl.stats.completion_tokens;
+        for (auto* vp : sl.vis_ptrs) if (vp) cudaFree(vp);
+        sl.vis_ptrs.clear();
+        if (use_paged_kv_) paged_kv_.release_pages(sl.pages);
+        auto cb_done = std::move(sl.on_done);
+        GenStats fin_stats = sl.stats;
+        sl.on_token = nullptr;
+        sl.on_done = nullptr;
+        sl.is_cancelled = nullptr;
+        sl.active = false;
+        if (cb_done) cb_done(fin_stats, false);
+        ++n;
+    }
+    return n;
 }
 
 bool MuseEngine::step_scheduler() {
@@ -2088,6 +2154,7 @@ bool MuseEngine::step_scheduler() {
         GenStats fin_stats = sl.stats;
         sl.on_token = nullptr;
         sl.on_done = nullptr;
+        sl.is_cancelled = nullptr;
         sl.active = false;
         if (cb_done) cb_done(fin_stats, ok);
     };
@@ -2096,6 +2163,38 @@ bool MuseEngine::step_scheduler() {
         for (int32_t s : sl.params.stop_tokens) if (s == tok) return true;
         return false;
     };
+
+    static const int kSlotIdleTimeoutS = []() {
+        if (const char* e = std::getenv("PICO_SLOT_IDLE_TIMEOUT_S")) return std::max(0, std::atoi(e));
+        return 120;
+    }();
+    static const int kSlotMaxS = []() {
+        if (const char* e = std::getenv("PICO_SLOT_MAX_SECONDS")) return std::max(0, std::atoi(e));
+        return 900;
+    }();
+    const auto now_step = std::chrono::steady_clock::now();
+    for (int s = 0; s < max_slots_; ++s) {
+        auto& sl = slots_[s];
+        if (!sl.active) continue;
+        if (sl.is_cancelled && sl.is_cancelled()) {
+            fprintf(stderr, "[sched] slot=%d req=%llu aborted (cancelled)\n", s, (unsigned long long)sl.req_id);
+            fflush(stderr);
+            finish_slot(s, "cancelled", true);
+            continue;
+        }
+        if (kSlotIdleTimeoutS > 0 && std::chrono::duration<double>(now_step - sl.t_last_progress).count() > kSlotIdleTimeoutS) {
+            fprintf(stderr, "[sched] slot=%d req=%llu aborted (idle_timeout %ds)\n", s, (unsigned long long)sl.req_id, kSlotIdleTimeoutS);
+            fflush(stderr);
+            finish_slot(s, "timeout", false);
+            continue;
+        }
+        if (kSlotMaxS > 0 && std::chrono::duration<double>(now_step - sl.t_pf0).count() > kSlotMaxS) {
+            fprintf(stderr, "[sched] slot=%d req=%llu aborted (max_timeout %ds)\n", s, (unsigned long long)sl.req_id, kSlotMaxS);
+            fflush(stderr);
+            finish_slot(s, "timeout", false);
+            continue;
+        }
+    }
 
     std::vector<int> pf_slots, dec_slots;
     for (int s = 0; s < max_slots_; ++s) {
@@ -2116,8 +2215,12 @@ bool MuseEngine::step_scheduler() {
         if (radix_save_pt > off && radix_save_pt < off + std::min(prefill_chunk_, chunk_lim)) {
             chunk_lim = radix_save_pt - off;
         }
-        const int max_pf_chunk = (s == 0) ? prefill_chunk_ : std::min(prefill_chunk_, kMaxBatchSplitTok);
+        const int max_pf_chunk = prefill_chunk_;
         const int n = std::min(max_pf_chunk, chunk_lim);
+        if (n <= 0) {
+            finish_slot(s, "error", false);
+            return has_active_slots();
+        }
         const bool is_last = (off + n == plen);
         const int df_keep_from = std::max(0, plen - kDfWindow);
         const bool need_df = sl.use_df && (off + n > df_keep_from);
@@ -2126,7 +2229,7 @@ bool MuseEngine::step_scheduler() {
         if (use_paged_kv_) {
             if (!paged_kv_.ensure_writable(sl.pages, sl.d_page_table, off, off + n, stream_)) {
                 finish_slot(s, "error", false);
-                return true;
+                return has_active_slots();
             }
         }
 
@@ -2142,26 +2245,14 @@ bool MuseEngine::step_scheduler() {
             }
         }
 
-        if (s == 0) {
-            forward_target(sl.prompt_ids.data() + off, n, off, need_df, is_last ? 1 : 0, aux_off,
-                           is_last && sl.greedy, nullptr, sl.eff_abl,
-                           chunk_vis.empty() ? nullptr : chunk_vis.data(),
-                           static_cast<int>(chunk_vis.size()));
-        } else {
-            std::vector<int32_t> t_ids(n), t_slot(n, s), t_pos(n), t_base(n, off), t_aux(n);
-            for (int i = 0; i < n; ++i) {
-                t_ids[i] = sl.prompt_ids[off + i];
-                t_pos[i] = off + i;
-                t_aux[i] = (need_df && i >= aux_off) ? (i - aux_off) : -1;
-            }
-            std::vector<int32_t> lsrc;
-            if (is_last) lsrc.push_back(n - 1);
-            forward_target_batched(t_ids, t_slot, t_pos, t_pos, t_base, {}, t_aux, lsrc, chunk_vis,
-                                   is_last && sl.greedy, sl.eff_abl);
-        }
+        forward_target(sl.prompt_ids.data() + off, n, off, need_df, is_last ? 1 : 0, aux_off,
+                       is_last && sl.greedy, nullptr, sl.eff_abl,
+                       chunk_vis.empty() ? nullptr : chunk_vis.data(),
+                       static_cast<int>(chunk_vis.size()), s);
         if (need_df) df_ingest_ctx(n - aux_off, off + aux_off, stream_, s);
 
         sl.prefill_done = off + n;
+        sl.t_last_progress = std::chrono::steady_clock::now();
         sl.cur_pos = sl.prefill_done;
         if (radix_save_pt > 0 && sl.prefill_done == radix_save_pt) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -2341,7 +2432,11 @@ bool MuseEngine::step_scheduler() {
                 chunk_lim = pf_radix_save_pt - off;
             }
             const int n = std::min(budget, chunk_lim);
-            if (n > 0 && (!use_paged_kv_ || paged_kv_.ensure_writable(sl.pages, sl.d_page_table, off, off + n, stream_))) {
+            if (n <= 0) {
+                finish_slot(s, "error", false);
+            } else if (use_paged_kv_ && !paged_kv_.ensure_writable(sl.pages, sl.d_page_table, off, off + n, stream_)) {
+                finish_slot(s, "error", false);
+            } else {
                 pf_piggy_slot = s;
                 pf_piggy_off = off;
                 pf_piggy_n = n;
@@ -2377,7 +2472,14 @@ bool MuseEngine::step_scheduler() {
         }
     }
 
-    if (tok_ids.empty()) return !pf_slots.empty();
+    if (tok_ids.empty()) {
+        if (plans.empty() && !pf_slots.empty()) {
+            bool any_dec_still_active = false;
+            for (int ds : dec_slots) if (slots_[ds].active) any_dec_still_active = true;
+            if (any_dec_still_active) finish_slot(pf_slots[0], "error", false);
+        }
+        return has_active_slots();
+    }
 
     forward_target_batched(tok_ids, tok_slot, tok_store_pos, tok_rope_pos, tok_seq_base, {},
                            tok_aux_row, logit_src_idx, vis_slices, all_greedy, eff_abl);
@@ -2546,6 +2648,7 @@ bool MuseEngine::step_scheduler() {
         if (sl.use_df) df_ingest_ctx(n_commit, sl.cur_pos, stream_, dp.slot);
         for (int i = 0; i < n_commit; ++i) sl.cached_ids.push_back(dp.verify_blk[i]);
         sl.cur_pos += n_commit;
+        sl.t_last_progress = std::chrono::steady_clock::now();
         ++sl.stats.spec_steps;
         sl.stats.spec_accepted += n_commit;
 
@@ -2575,6 +2678,7 @@ bool MuseEngine::step_scheduler() {
         auto& sl = slots_[pf_piggy_slot];
         if (pf_piggy_need_df) df_ingest_ctx(pf_piggy_n - pf_piggy_aux_off, pf_piggy_off + pf_piggy_aux_off, stream_, pf_piggy_slot);
         sl.prefill_done = pf_piggy_off + pf_piggy_n;
+        sl.t_last_progress = std::chrono::steady_clock::now();
         sl.cur_pos = sl.prefill_done;
         if (pf_radix_save_pt > 0 && sl.prefill_done == pf_radix_save_pt) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));

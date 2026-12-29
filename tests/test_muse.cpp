@@ -561,6 +561,25 @@ int main() {
         auto vr_rej = muse::verify_tree_stochastic_precomputed(p64, p64.n_nodes, packs, cprobs, bonus, u_rej);
         CHECK(vr_rej.n_accept == 0 && vr_rej.bonus_tok == 777);
     }
+    {
+        // v0.14.1 tool call JSON repair & unread counter checks
+        muse::MuseChannelParser mp;
+        std::vector<muse::ParsedToolCall> tcs;
+        std::string broken = "<atem:function_calls><atem:invoke name=\"get_weather\">"
+                             "<atem:parameter name=\"opts\">{\"city\":\"SH\",</atem:parameter>"
+                             "</atem:invoke></atem:function_calls>";
+        CHECK(muse::parse_atem_block(broken, "", mp.schemas, tcs, &mp.tool_args_repaired));
+        CHECK(tcs.size() == 1 && mp.tool_args_repaired == 1);
+        auto j_ok = nlohmann::json::parse(tcs[0].arguments_json);
+        CHECK(j_ok["opts"]["city"] == "SH");
+
+        mp.state = muse::MuseChannelParser::State::ToolBody;
+        mp.tool_buf = "<atem:function_calls><atem:invoke></atem:invoke>";
+        std::string out_r, out_c;
+        tcs.clear();
+        mp.flush(out_r, out_c, tcs);
+        CHECK(tcs.empty() && mp.tool_calls_unread == 1 && out_c.find("atem") != std::string::npos);
+    }
     printf("ALL MUSE UNIT TESTS PASSED (%d assertions, ASan+UBSan clean)\n", g_pass);
     return 0;
 }

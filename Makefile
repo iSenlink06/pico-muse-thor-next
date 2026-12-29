@@ -94,10 +94,10 @@ test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
 # Meta Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 Native sm_110a Target (build/pico-muse)
 # ============================================================================
 MUSE_DIR      := muse
-MUSE_HDRS     := $(wildcard $(MUSE_DIR)/*.cuh $(MUSE_DIR)/*.hpp) $(SRC_DIR)/safetensors.hpp
+MUSE_HDRS     := $(wildcard $(MUSE_DIR)/*.cuh $(MUSE_DIR)/*.hpp) $(SRC_DIR)/safetensors.hpp $(SRC_DIR)/http/security.hpp
 MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/paged_kv.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/vision.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
 MUSE_CU_OBJS  := $(patsubst $(MUSE_DIR)/%.cu,$(BUILD_DIR)/muse/%.o,$(MUSE_CU_SRCS))
-MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o $(BUILD_DIR)/muse/vision_prep.o
+MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o $(BUILD_DIR)/muse/vision_prep.o $(BUILD_DIR)/muse/metrics_store.o
 MUSE_TARGET   := $(BUILD_DIR)/pico-muse
 
 muse-dirs:

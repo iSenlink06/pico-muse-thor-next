@@ -57,7 +57,6 @@ private:
 
     static constexpr int kMaxPatches = kVisMaxImageTokens * 4; // 16384
     static constexpr int kMaxMerged  = kVisMaxImageTokens;     // 4096
-    static constexpr size_t kAttnSPBudget = 64ull << 20;       // 64 MiB S(FP32)+P(BF16)
 
     // Reusable GPU buffers (allocated once in init)
     __nv_bfloat16* x_hidden_  = nullptr; // [kMaxPatches, 1536]
@@ -68,7 +67,9 @@ private:
     __nv_bfloat16* attn_out_  = nullptr; // [kMaxPatches, 1536]
     __nv_bfloat16* w_scratch_ = nullptr; // [8960, 1536] dequant buffer (26.25 MiB)
     __nv_bfloat16* mlp_mid_   = nullptr; // [4096, 8960] chunked MLP buffer (70.0 MiB)
-    void*          attn_sp_   = nullptr; // 64 MiB (S FP32 + P BF16)
+    void*          d_win_tiles_  = nullptr;
+    void*          d_full_tiles_ = nullptr;
+    static constexpr int kMaxVisTiles = 2048;
 
     // Small index buffers in window order
     int32_t* d_inv_perm_  = nullptr; // [kMaxPatches]: raster_idx -> win_sorted_idx

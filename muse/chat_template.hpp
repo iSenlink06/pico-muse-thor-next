@@ -2,6 +2,7 @@
 
 #include "tokenizer.hpp"
 #include "json.hpp"
+#include "../src/http/observability.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -537,7 +538,7 @@ inline ToolSchemaMap build_tool_schema_map(const nlohmann::json& tools) {
     return out;
 }
 
-inline nlohmann::json coerce_atem_param(const std::string& raw, const std::string& schema_type) {
+inline nlohmann::json coerce_atem_param(const std::string& raw, const std::string& schema_type, int32_t* repaired_count = nullptr) {
     if (schema_type == "string") {
         return nlohmann::json(raw);
     }
@@ -565,6 +566,14 @@ inline nlohmann::json coerce_atem_param(const std::string& raw, const std::strin
     if (schema_type == "object" || schema_type == "array") {
         auto parsed = nlohmann::json::parse(tr, nullptr, false);
         if (!parsed.is_discarded()) return parsed;
+        std::string rep;
+        if (pico_obs::try_repair_json_string(tr, rep)) {
+            auto rparsed = nlohmann::json::parse(rep, nullptr, false);
+            if (!rparsed.is_discarded()) {
+                if (repaired_count) *repaired_count += 1;
+                return rparsed;
+            }
+        }
         return nlohmann::json(raw);
     }
     // Unknown schema type: preserve plain strings safely, parse explicit JSON containers/bools/null
@@ -574,6 +583,14 @@ inline nlohmann::json coerce_atem_param(const std::string& raw, const std::strin
     if (!tr.empty() && (tr.front() == '{' || tr.front() == '[')) {
         auto parsed = nlohmann::json::parse(tr, nullptr, false);
         if (!parsed.is_discarded() && (parsed.is_object() || parsed.is_array())) return parsed;
+        std::string rep;
+        if (pico_obs::try_repair_json_string(tr, rep)) {
+            auto rparsed = nlohmann::json::parse(rep, nullptr, false);
+            if (!rparsed.is_discarded() && (rparsed.is_object() || rparsed.is_array())) {
+                if (repaired_count) *repaired_count += 1;
+                return rparsed;
+            }
+        }
     }
     return nlohmann::json(raw);
 }
@@ -587,7 +604,8 @@ struct ParsedToolCall {
 inline bool parse_atem_block(const std::string& text,
                              const std::string& fallback_name,
                              const ToolSchemaMap& schemas,
-                             std::vector<ParsedToolCall>& out_calls) {
+                             std::vector<ParsedToolCall>& out_calls,
+                             int32_t* repaired_count = nullptr) {
     bool found_any = false;
     size_t pos = 0;
     const std::string kInvokeOpen = "<atem:invoke";
@@ -640,7 +658,7 @@ inline bool parse_atem_block(const std::string& text,
                         auto pit = pschema->find(pname);
                         if (pit != pschema->end()) stype = pit->second;
                     }
-                    args[pname] = coerce_atem_param(body.substr(val_start), stype);
+                    args[pname] = coerce_atem_param(body.substr(val_start), stype, repaired_count);
                 }
                 break;
             }
@@ -650,7 +668,7 @@ inline bool parse_atem_block(const std::string& text,
                     auto pit = pschema->find(pname);
                     if (pit != pschema->end()) stype = pit->second;
                 }
-                args[pname] = coerce_atem_param(body.substr(val_start, val_end - val_start), stype);
+                args[pname] = coerce_atem_param(body.substr(val_start, val_end - val_start), stype, repaired_count);
             }
             ppos = val_end + kParamClose.size();
         }
@@ -664,11 +682,21 @@ inline bool parse_atem_block(const std::string& text,
 
     if (!found_any && !fallback_name.empty()) {
         std::string tr = trim_ascii(text);
-        if (!tr.empty() && tr.front() == '{' && tr.back() == '}') {
+        if (!tr.empty() && tr.front() == '{') {
             auto parsed = nlohmann::json::parse(tr, nullptr, false);
             if (!parsed.is_discarded() && parsed.is_object()) {
                 out_calls.push_back(ParsedToolCall{fallback_name, parsed.dump()});
                 found_any = true;
+            } else {
+                std::string rep;
+                if (pico_obs::try_repair_json_string(tr, rep)) {
+                    auto rparsed = nlohmann::json::parse(rep, nullptr, false);
+                    if (!rparsed.is_discarded() && rparsed.is_object()) {
+                        if (repaired_count) *repaired_count += 1;
+                        out_calls.push_back(ParsedToolCall{fallback_name, rparsed.dump()});
+                        found_any = true;
+                    }
+                }
             }
         }
     }
@@ -688,6 +716,8 @@ struct MuseChannelParser {
     std::string tool_buf;
     IncrementalUTF8Decoder utf8;
     ToolSchemaMap schemas;
+    int32_t tool_args_repaired = 0;
+    int32_t tool_calls_unread = 0;
 
     void set_tools(const nlohmann::json& tools) {
         schemas = build_tool_schema_map(tools);
@@ -703,7 +733,8 @@ struct MuseChannelParser {
             else if (state == State::ToolBody) tool_buf += rem;
         }
         if (state == State::ToolBody && !tool_buf.empty()) {
-            if (!parse_atem_block(tool_buf, current_recipient, schemas, out_tool_calls)) {
+            if (!parse_atem_block(tool_buf, current_recipient, schemas, out_tool_calls, &tool_args_repaired)) {
+                tool_calls_unread += 1;
                 out_content += tool_buf;
             }
             tool_buf.clear();

@@ -31,6 +31,8 @@ struct GenParams {
     uint64_t seed      = 42;
     bool  use_dflash   = true;
     float ablate_alpha = -1.0f; // < 0: engine default; == 0: force OFF; > 0: custom projection strength
+    std::string api;
+    std::string path;
     std::vector<int32_t> stop_tokens = {kTokEos, kTokEot};
     std::vector<MuseProcessedImage> images;
 };
@@ -44,6 +46,28 @@ struct GenStats {
     int    spec_steps       = 0;
     int    spec_accepted    = 0; // total committed tokens across spec_steps
     std::string finish_reason = "stop";
+};
+
+struct EngineSlotStatus {
+    int id = 0;
+    bool active = false;
+    bool is_prefill = false;
+    int prompt_tokens = 0;
+    int cached_tokens = 0;
+    int prefill_done = 0;
+    int generated = 0;
+    int max_tokens = 0;
+    int ctx_used = 0;
+    double started_epoch = 0.0;
+    double ttft_s = -1.0;
+    double prompt_ms = -1.0;
+    double tok_s = 0.0;
+    double draft_len = 0.0;
+    int64_t drafts_offered = 0;
+    int64_t drafts_accepted = 0;
+    int32_t verify_steps = 0;
+    std::string api;
+    std::string path;
 };
 
 struct EngineStatus {
@@ -61,6 +85,7 @@ struct EngineStatus {
     size_t pool_vram_bytes = 0;
     int64_t total_prompt_tokens = 0;
     int64_t total_completion_tokens = 0;
+    std::vector<EngineSlotStatus> slots;
 };
 
 class MuseEngine {
@@ -84,8 +109,10 @@ public:
                        const std::vector<int32_t>& prompt_ids,
                        const GenParams& params,
                        std::function<bool(int32_t)> on_token,
-                       std::function<void(const GenStats&, bool ok)> on_done);
+                       std::function<void(const GenStats&, bool ok)> on_done,
+                       std::function<bool()> is_cancelled = nullptr);
     bool step_scheduler();
+    int  abort_all_slots(const std::string& reason = "cancelled");
     bool has_active_slots() const;
     int  active_slot_count() const;
     int  max_slots() const { return max_slots_; }
@@ -159,6 +186,8 @@ public:
     bool tree_dynamic() const { return tree_dynamic_; }
     size_t weight_vram_bytes() const { return weights_.total_vram_bytes(); }
     size_t kv_vram_bytes() const { return kv_bytes_; }
+    size_t vision_vram_bytes() const { return vision_enc_.workspace_bytes(); }
+    KvDtype kv_dtype() const { return kv_dtype_; }
 
 private:
     struct StepArgs {
@@ -188,14 +217,16 @@ private:
                              float eff_abl_alpha = 0.0f,
                              const float* d_abl_alpha = nullptr,
                              const VisPatchSlice* vis_slices = nullptr,
-                             int n_vis_slices = 0);
+                             int n_vis_slices = 0,
+                             int slot_idx = 0);
     void forward_target(const int32_t* host_ids, int T, int pos_start,
                         bool capture_aux, int logits_tail, int aux_row_off = 0,
                         bool greedy_only = false,
                         cudaEvent_t ev_after_tap = nullptr,
                         float eff_abl_alpha = -1.0f,
                         const VisPatchSlice* vis_slices = nullptr,
-                        int n_vis_slices = 0);
+                        int n_vis_slices = 0,
+                        int slot_idx = 0);
     void forward_target_tree(const MuseTreePlan& plan, int active_n, int pos_start,
                              bool greedy_only = false,
                              float eff_abl_alpha = -1.0f);
@@ -279,6 +310,7 @@ private:
         GenStats stats;
         std::function<bool(int32_t)> on_token;
         std::function<void(const GenStats&, bool)> on_done;
+        std::function<bool()> is_cancelled;
         std::vector<int32_t> prompt_ids;
         std::vector<int32_t> emitted_tokens;
         std::vector<std::tuple<int32_t, int32_t, uint64_t>> cur_img_spans;
@@ -291,8 +323,10 @@ private:
         bool  greedy = true;
         float eff_abl = 0.0f;
         uint64_t rng = 0;
+        double started_epoch = 0.0;
         std::chrono::steady_clock::time_point t_pf0{};
         std::chrono::steady_clock::time_point t_dec0{};
+        std::chrono::steady_clock::time_point t_last_progress{};
         SuffixLookupIndex suffix_idx;
         LookupAcceptanceModel lookup_model;
         DraftEchoBigram draft_echo;
